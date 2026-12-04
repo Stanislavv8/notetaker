@@ -72,3 +72,55 @@ jobs:
             **Без установки** — файл `…-portable.zip`: распакуйте и запустите `Notetaker.exe`.
 
             Windows может предупредить, что программа не подписана: «Подробнее» → «Выполнить в любом случае».
+
+            **macOS** (14.2 и новее, Mac на Apple Silicon — M1 и новее) — файл `…-macos.zip`: распакуйте и перенесите `Notetaker.app` в «Программы». Программа не подписана сертификатом Apple: при первом запуске откройте «Системные настройки» → «Конфиденциальность и безопасность» → «Всё равно открыть».
+
+  build-mac:
+    runs-on: macos-14  # Apple Silicon
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Зависимости
+        run: python -m pip install -r requirements-build.txt
+
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: models-${{ hashFiles('scripts/fetch_models.py') }}
+
+      - name: Модели
+        run: python scripts/fetch_models.py
+
+      - name: Сборка
+        env:
+          PYTHONUTF8: "1"
+        run: python scripts/build.py
+
+      - name: Проверка app — расшифровка без Python и модули записи
+        run: |
+          python -c "import numpy as np, soundfile as sf; t=np.arange(48000*5)/48000; x=np.stack([0.1*np.sin(2*np.pi*220*t)]*2,1); sf.write('smoke.ogg', x, 48000, format='OGG', subtype='OPUS')"
+          APP=build/dist/Notetaker.app/Contents/MacOS/Notetaker
+          "$APP" --transcribe "$PWD/smoke.ogg" "$PWD/smoke.md"; code=$?
+          cat smoke.md.log
+          [ $code -eq 0 ] && grep -q "готово" smoke.md.log
+          "$APP" --selftest "$PWD/selftest.txt"; code=$?
+          cat selftest.txt
+          [ $code -eq 0 ] && grep -q "готово" selftest.txt
+          codesign --verify --deep --strict build/dist/Notetaker.app
+          plutil -p build/dist/Notetaker.app/Contents/Info.plist | grep -E "NSMicrophone|NSAudioCapture|ShortVersion"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notetaker-macos
+          path: dist/Notetaker-*-macos.zip
+          retention-days: 7
+
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          files: dist/Notetaker-*-macos.zip
+          fail_on_unmatched_files: true

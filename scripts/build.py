@@ -34,9 +34,27 @@ def iscc():
     return None
 
 
+def build_mac():
+    """macOS: build/dist/Notetaker.app → dist/Notetaker-<версия>-macos.zip. Подпись — своя (ad-hoc), без сертификата Apple:
+    при первом запуске macOS попросит разрешить программу в «Конфиденциальность и безопасность»."""
+    run(sys.executable, os.path.join("scripts", "make_icon.py"), os.path.join(PKG, "notetaker.icns"))
+    run(sys.executable, "-m", "PyInstaller", os.path.join(PKG, "notetaker-mac.spec"), "--noconfirm", "--clean",
+        "--distpath", "build/dist", "--workpath", "build/work")
+    app = os.path.join(ROOT, "build", "dist", "Notetaker.app")
+    run("codesign", "--force", "--deep", "--sign", "-", app)
+    os.makedirs(os.path.join(ROOT, "dist"), exist_ok=True)
+    out = os.path.join(ROOT, "dist", f"Notetaker-{VERSION}-macos.zip")
+    if os.path.exists(out):
+        os.remove(out)
+    run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, out)  # ditto, а не zipfile: сохраняет ссылки бандла
+    print("готово:", out)
+
+
 def main():
     if not os.path.exists(os.path.join(ROOT, "models", "3dspeaker_campplus.onnx")):
         run(sys.executable, os.path.join("scripts", "fetch_models.py"))
+    if sys.platform == "darwin":
+        return build_mac()
     run(sys.executable, os.path.join("scripts", "make_icon.py"), os.path.join(PKG, "notetaker.ico"))
     t = ", ".join((VERSION.split(".") + ["0"] * 4)[:4])
     with open(os.path.join(PKG, "version.txt"), "w", encoding="utf-8") as f:

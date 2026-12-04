@@ -5,6 +5,7 @@ models/
 build/
 dist/
 packaging/notetaker.ico
+packaging/notetaker.icns
 packaging/version.txt
 data/
 meetings/

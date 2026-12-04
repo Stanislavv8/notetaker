@@ -14,7 +14,13 @@
 - Дальше: встреча.ogg и расшифровка.md в папке встречи; «Скопировать для выжимки» кладёт расшифровку
   с готовым промтом в буфер обмена — вставить в любой чат с нейросетью.
 """
-import argparse, collections, ctypes, datetime, functools, json, os, queue, shutil, subprocess, sys, threading, time, wave, winreg
+import argparse, collections, ctypes, datetime, functools, json, os, queue, shutil, subprocess, sys, threading, time, wave
+
+IS_MAC = sys.platform == "darwin"
+if IS_MAC:
+    from . import macos
+else:
+    import winreg
 
 from .paths import APP_DIR, BUNDLE_DIR, DATA_DIR, FROZEN, MEETINGS_DIR
 
@@ -32,7 +38,7 @@ VAD_RATE, VAD_EVERY, VAD_WINDOW = 16000, 5, 10  # детектор речи: 16 
 CAL_ASK_AFTER, CAL_WAIT, CAL_AGAIN = 300, 600, 900  # с: спросить после конца встречи; ждать ответа; «ещё пишем» — снова
 RATE = 48000  # дорожки пишутся моно 48 кГц
 QUIET_WARN = 60  # с: дорожка молчит, а другая звучит — предупредить в окне
-DEFAULT_DEVICE = "По умолчанию Windows"
+DEFAULT_DEVICE = macos.DEFAULT_DEVICE if IS_MAC else "По умолчанию Windows"
 AUDIO, TRANSCRIPT = "встреча.ogg", "расшифровка.md"
 # PortAudio не переносит запуск и остановку потоков из разных потоков одновременно: звук ломается до перезапуска
 # («Unanticipated host error»). Все такие операции — под этим замком.
@@ -64,6 +70,8 @@ def log(msg):
 
 def mic_users():
     """Приложения, которые сейчас держат микрофон: {ключ: (имя, время начала)}."""
+    if IS_MAC:
+        return macos.mic_users(tuple(APP_NAMES))
     found = {}
 
     def walk(path):
@@ -115,6 +123,7 @@ class Capture:
         self.devices, self.levels = ["", ""], [0.0, 0.0]
         self.t0 = self.last_sound = self.last_speech = time.time()
         self.vad_buf = [collections.deque(), collections.deque()]  # последние VAD_WINDOW с каждой дорожки, 16 кГц
+        self.vad_len = [0, 0]
         self.heard = [self.t0, self.t0]  # когда дорожка последний раз была не тихой
         self.alive = [self.t0, self.t0]  # когда в дорожке был хоть какой-то сигнал
         self.lock = threading.Lock()  # только запись в файлы
@@ -233,33 +242,38 @@ class Capture:
         import numpy as np
 
         def cb(data, frames, info, status):
-            x = np.frombuffer(data, dtype=np.int16).reshape(-1, ch).astype(np.float32).mean(axis=1)
-            if rate != RATE:
-                x = np.interp(np.linspace(0, len(x) - 1, round(len(x) * RATE / rate)), np.arange(len(x)), x)
-            self.tick[track] = time.time()
-            rms = float(np.sqrt(np.mean(x ** 2))) if len(x) else 0.0
-            peak = float(np.abs(x).max()) if len(x) else 0.0
-            self.levels[track] = min(1.0, max(0.0, (20 * np.log10(max(peak, 1) / 32768) + 50) / 50))  # −50…0 дБ
-            if rms > 0:
-                self.alive[track] = time.time()
-            if rms > SILENCE_RMS:
-                self.last_sound = self.heard[track] = time.time()
-            if self.files[track]:  # для детектора речи: 48 → 16 кГц средним по трём отсчётам
-                buf = self.vad_buf[track]
-                buf.append(x[:len(x) // 3 * 3].reshape(-1, 3).mean(axis=1))
-                while len(buf) > VAD_WINDOW * 50 + 10:  # обработчик зовётся 50 раз в секунду
-                    buf.popleft()
-            with self.lock:
-                w = self.files[track]
-                if w:
-                    gap = int((time.time() - self.t0) * RATE) - len(x) - self.written[track]
-                    if gap > RATE // 5:  # смена устройства или сбой: дописать тишину, чтобы дорожки не разъехались
-                        w.writeframes(bytes(2 * gap))
-                        self.written[track] += gap
-                    w.writeframes(x.astype(np.int16).tobytes())
-                    self.written[track] += len(x)
+            self._ingest(track, np.frombuffer(data, dtype=np.int16).reshape(-1, ch).astype(np.float32).mean(axis=1), rate)
             return None, self.pa.paContinue
         return cb
+
+    def _ingest(self, track, x, rate):
+        """Кусок звука дорожки (моно, шкала int16, частота rate) → шкала, детектор речи, файл."""
+        import numpy as np
+        if rate != RATE:
+            x = np.interp(np.linspace(0, len(x) - 1, round(len(x) * RATE / rate)), np.arange(len(x)), x)
+        self.tick[track] = time.time()
+        rms = float(np.sqrt(np.mean(x ** 2))) if len(x) else 0.0
+        peak = float(np.abs(x).max()) if len(x) else 0.0
+        self.levels[track] = min(1.0, max(0.0, (20 * np.log10(max(peak, 1) / 32768) + 50) / 50))  # −50…0 дБ
+        if rms > 0:
+            self.alive[track] = time.time()
+        if rms > SILENCE_RMS:
+            self.last_sound = self.heard[track] = time.time()
+        if self.files[track]:  # для детектора речи: 48 → 16 кГц средним по трём отсчётам
+            buf = self.vad_buf[track]
+            buf.append(x[:len(x) // 3 * 3].reshape(-1, 3).mean(axis=1))
+            self.vad_len[track] += len(buf[-1])
+            while len(buf) > 1 and self.vad_len[track] - len(buf[0]) >= VAD_RATE * VAD_WINDOW:  # последние 10 с
+                self.vad_len[track] -= len(buf.popleft())
+        with self.lock:
+            w = self.files[track]
+            if w:
+                gap = int((time.time() - self.t0) * RATE) - len(x) - self.written[track]
+                if gap > RATE // 5:  # смена устройства или сбой: дописать тишину, чтобы дорожки не разъехались
+                    w.writeframes(bytes(2 * gap))
+                    self.written[track] += gap
+                w.writeframes(np.clip(x, -32768, 32767).astype(np.int16).tobytes())
+                self.written[track] += len(x)
 
     def stop(self):
         with PA_LOCK:
@@ -278,8 +292,92 @@ class Capture:
             self.p.terminate()
 
 
+class MacCapture(Capture):
+    """То же на macOS: микрофон — через PortAudio (sounddevice), звук компьютера — весь звук Mac через Core Audio tap.
+    Динамики выбирать не нужно: tap слышит всё, что играет Mac, в любые наушники."""
+
+    def __init__(self, mic=None, speaker=None, folder=None):
+        self.files = [None, None]
+        if folder:
+            for i, name in enumerate(("me.wav", "them.wav")):
+                w = wave.open(os.path.join(folder, name), "wb")
+                w.setnchannels(1), w.setsampwidth(2), w.setframerate(RATE)
+                self.files[i] = w
+        self.streams, self.written = [None, None], [0, 0]
+        self.devices, self.levels = ["", macos.SYSTEM_SOUND], [0.0, 0.0]
+        self.t0 = self.last_sound = self.last_speech = time.time()
+        self.vad_buf, self.vad_len = [collections.deque(), collections.deque()], [0, 0]
+        self.heard, self.alive, self.tick = [self.t0, self.t0], [self.t0, self.t0], [self.t0, self.t0]
+        self.lock = threading.Lock()
+        self.stopped = False
+        self.names = [mic, None]
+        try:
+            self.switch(0, mic)
+            self.switch(1, None)
+        except Exception:
+            self.stop()
+            raise
+        if folder:
+            threading.Thread(target=self._guard, daemon=True).start()
+            threading.Thread(target=self._vad, daemon=True).start()
+
+    def switch(self, track, name):
+        with PA_LOCK:
+            if self.stopped:
+                return
+            self.names[track] = name if track == 0 else None
+            self._switch(track, self.names[track])
+
+    def _switch(self, track, name):
+        macos.close(self.streams[track])
+        self.streams[track] = None
+        feed = functools.partial(self._ingest, track)
+        if track == 0:
+            self.streams[0], self.devices[0] = macos.open_mic(name, feed)
+        else:
+            self.streams[1] = macos.open_system(feed)
+
+    def _guard(self):
+        """Дорожка замолчала совсем (отключили гарнитуру, macOS сменила устройство) — открыть её заново."""
+        while not self.stopped:
+            time.sleep(2)
+            dead = [t for t in range(2) if time.time() - self.tick[t] > 3]
+            if not dead or self.stopped:
+                continue
+            try:
+                with PA_LOCK:
+                    if self.stopped:
+                        return
+                    for t in dead:
+                        self.tick[t] = time.time()
+                        self._switch(t, self.names[t])
+                log(f"дорожка {'/'.join(('микрофон', 'звук')[t] for t in dead)} замолчала — переоткрыл: {self.devices[0]}")
+            except Exception as e:
+                log(f"переоткрыть устройства не вышло: {e!r}")
+                self.tick = [time.time()] * 2
+
+    def stop(self):
+        with PA_LOCK:
+            if self.stopped:
+                return
+            self.stopped = True
+            for s in self.streams:
+                macos.close(s)
+            with self.lock:
+                files, self.files = self.files, [None, None]
+                for w in files:
+                    if w:
+                        w.close()
+
+
+if IS_MAC:
+    Capture = MacCapture  # noqa: F811 — дальше по коду везде Capture
+
+
 def list_devices():
     """Имена микрофонов и динамиков WASAPI для выпадающих списков окна."""
+    if IS_MAC:
+        return macos.input_devices(), []
     import pyaudiowpatch as pa
     with PA_LOCK:
         com()
@@ -343,6 +441,7 @@ DONE = "расшифровка готова"
 
 # --- оформление: светлая тема Windows 11 (sv-ttk), компоновка окна прежняя ---
 BG, TRACK, STRIPE = "#fafafa", "#e6e6e6", "#f3f3f3"
+SEMIBOLD = ("Helvetica Neue", "bold") if IS_MAC else ("Segoe UI Semibold",)
 MUTED, WORK, ERROR, OK = "#6b6b6b", "#9a6700", "#c42b1c", "#0f7b0f"
 
 
@@ -360,13 +459,13 @@ def theme(root, k):
         log(f"тема: {e!r}")
     style = ttk.Style(root)
     root.configure(bg=BG)
-    style.configure("Big.TLabel", font=("Segoe UI Semibold", 15))
-    style.configure("Head.TLabel", font=("Segoe UI Semibold", 10))
+    style.configure("Big.TLabel", font=(*SEMIBOLD[:1], 15, *SEMIBOLD[1:]))
+    style.configure("Head.TLabel", font=(*SEMIBOLD[:1], 10 if not IS_MAC else 13, *SEMIBOLD[1:]))
     style.configure("Muted.TLabel", foreground=MUTED)
     style.map("Muted.TLabel", foreground=[("!disabled", MUTED)])
     style.configure("Done.TLabel", foreground=OK)
     style.configure("Treeview", rowheight=int(28 * k))
-    style.configure("Treeview.Heading", font=("Segoe UI Semibold", 9))
+    style.configure("Treeview.Heading", font=(*SEMIBOLD[:1], 9 if not IS_MAC else 12, *SEMIBOLD[1:]))
     return style
 
 
@@ -374,6 +473,7 @@ def theme(root, k):
 APP_NAMES = {"ms-teams": "Teams", "teams": "Teams", "zoom": "Zoom", "telemost": "Телемост", "skype": "Skype",
              "chrome": "звонок в браузере", "msedge": "звонок в браузере", "firefox": "звонок в браузере",
              "browser": "звонок в браузере", "opera": "звонок в браузере", "yandex": "звонок в браузере",
+             "safari": "звонок в браузере", "arc": "звонок в браузере", "facetime": "FaceTime",
              "telegram": "Telegram", "whatsapp": "WhatsApp", "discord": "Discord", "slack": "Slack",
              "вручную": "запись вручную", "восстановлена": "восстановленная запись"}
 
@@ -465,14 +565,15 @@ class App:
     processing = False
 
     def __init__(self, hidden):
-        import pystray, tkinter as tk
-        try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # чёткое окно при масштабе экрана 125–150 %
-        except Exception:
-            pass
-        # своё имя приложения для Windows: панель задач берёт значок и команду запуска из ярлыка с тем же именем
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
-        start_menu_shortcut()
+        import tkinter as tk
+        if not IS_MAC:
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)  # чёткое окно при масштабе экрана 125–150 %
+            except Exception:
+                pass
+            # своё имя приложения для Windows: панель задач берёт значок и команду запуска из ярлыка с тем же именем
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+            start_menu_shortcut()
         self.state, self.rec, self.folder, self.app_name, self.started = "idle", None, None, "", None
         self.cancelled, self.seen, self.hidden, self.manual = False, set(), hidden, False
         self.announced = False  # сказали ли уведомлением, что пишем встречу (автозапись — только после минуты)
@@ -484,6 +585,10 @@ class App:
         self.files = []  # записи, с которыми запустили программу
         self.flash = ("", 0.0)  # короткое сообщение под списком встреч и до какого времени его показывать
         self.root = tk.Tk()
+        if IS_MAC:
+            self.icon = macos.DockIcon()
+            return
+        import pystray
         self.icon = pystray.Icon("notetaker", picture("grey"), "Notetaker", menu=pystray.Menu(
             # щелчок по значку — всегда окно: если он же отменяет запись, встречу стирают, желая её остановить
             pystray.MenuItem("Открыть окно", lambda: self.root.after(0, self.open_window), default=True),
@@ -501,10 +606,14 @@ class App:
         from tkinter import ttk
         r = self.root
         r.title("Notetaker")
-        k = r.winfo_fpixels("1i") / 96  # масштаб экрана Windows
+        k = 1.0 if IS_MAC else r.winfo_fpixels("1i") / 96  # масштаб экрана Windows (на Mac Tk считает в пунктах)
         r.geometry(f"{int(760 * k)}x{int(660 * k)}")
         r.minsize(int(620 * k), int(600 * k))
-        r.iconbitmap(default=icon_file())
+        if IS_MAC:  # значок в Dock — щелчок открывает окно, «Завершить» в Dock — выход
+            r.createcommand("::tk::mac::ReopenApplication", self.open_window)
+            r.createcommand("::tk::mac::Quit", self.quit)
+        else:
+            r.iconbitmap(default=icon_file())
         for c in ("grey", "yellow", "red"):  # значки трея — заранее, чтобы смена состояния не ждала рисования
             picture(c)
         r.protocol("WM_DELETE_WINDOW", r.withdraw)  # крестик прячет окно, Notetaker продолжает работать
@@ -551,8 +660,8 @@ class App:
         self.auto_var = tk.BooleanVar(value=self.settings["auto"])
         ttk.Checkbutton(opts, text="Записывать звонки автоматически", variable=self.auto_var,
                         command=self.toggle_auto).pack(anchor="w")
-        self.startup_var = tk.BooleanVar(value=os.path.exists(STARTUP_LNK))
-        ttk.Checkbutton(opts, text="Запускать при входе в Windows", variable=self.startup_var,
+        self.startup_var = tk.BooleanVar(value=macos.startup_enabled() if IS_MAC else os.path.exists(STARTUP_LNK))
+        ttk.Checkbutton(opts, text="Запускать при входе в " + ("macOS" if IS_MAC else "Windows"), variable=self.startup_var,
                         command=self.toggle_startup).pack(anchor="w")
 
         ttk.Label(r, text="Встречи", style="Head.TLabel").pack(anchor="w", padx=20, pady=(18, 6))
@@ -572,7 +681,8 @@ class App:
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.bind("<Double-1>", lambda e: self.open_selected())
         self.tree.bind("<F2>", lambda e: self.rename())
-        self.tree.bind("<Button-3>", self.context_menu)
+        for ev in (("<Button-2>", "<Control-Button-1>") if IS_MAC else ("<Button-3>",)):  # правая кнопка на Mac — Button-2
+            self.tree.bind(ev, self.context_menu)
         self.menu = tk.Menu(r, tearoff=0)
         for label, cmd in (("Открыть расшифровку", self.open_selected), ("Скопировать для выжимки", self.copy_for_summary),
                            ("Переименовать…", self.rename), ("Показать в папке", self.show_in_folder),
@@ -749,16 +859,16 @@ class App:
             return
         path = self.transcript(i) or self.history[i]["folder"]
         if os.path.exists(path):
-            os.startfile(path)
+            open_path(path)
 
     def open_folder(self):
         os.makedirs(MEETINGS_DIR, exist_ok=True)
-        os.startfile(MEETINGS_DIR)
+        open_path(MEETINGS_DIR)
 
     def show_in_folder(self):
         i = self.selected()
         if i is not None and os.path.isdir(self.history[i]["folder"]):
-            os.startfile(self.history[i]["folder"])
+            open_path(self.history[i]["folder"])
 
     def context_menu(self, event):
         row = self.tree.identify_row(event.y)
@@ -810,7 +920,9 @@ class App:
         save_json(SETTINGS, self.settings)
 
     def toggle_startup(self):
-        if self.startup_var.get():
+        if IS_MAC:
+            macos.set_startup(self.startup_var.get())
+        elif self.startup_var.get():
             make_shortcut(STARTUP_LNK, "--hidden")
         elif os.path.exists(STARTUP_LNK):
             os.remove(STARTUP_LNK)
@@ -818,6 +930,8 @@ class App:
     # --- запись ---
 
     def tray(self, color, title):
+        if IS_MAC:
+            return
         self.icon.icon, self.icon.title = picture(color), f"Notetaker: {title}"[:127]
         self.icon.update_menu()
 
@@ -1184,8 +1298,25 @@ def has_audio(folder):
     return has_tracks(folder) or os.path.exists(os.path.join(folder, AUDIO))
 
 
+def open_path(path):
+    """Открыть файл или папку программой по умолчанию (Блокнот, Проводник; на Mac — TextEdit, Finder)."""
+    if IS_MAC:
+        macos.open_path(path)
+    else:
+        os.startfile(path)
+
+
+def message(text, error=False):
+    if IS_MAC:
+        macos.alert(text)
+    else:
+        ctypes.windll.user32.MessageBoxW(None, text, "Notetaker", 0x10 if error else 0x30)
+
+
 def to_recycle_bin(path):
     """Папку — в Корзину Windows (SHFileOperationW с FOF_ALLOWUNDO), без окон подтверждения."""
+    if IS_MAC:
+        return macos.to_trash(path)
     from ctypes import wintypes
 
     class OP(ctypes.Structure):
@@ -1313,7 +1444,23 @@ def main():
                     help="расшифровать файл и выйти (проверка сборки; ход — в ВЫХОД.md.log)")
     ap.add_argument("--topics", nargs=2, metavar=("РАСШИФРОВКА.md", "ВЫХОД.txt"),
                     help="темы встречи в файл и выйти (проверка сборки)")
+    ap.add_argument("--selftest", metavar="ВЫХОД.txt",
+                    help="проверка сборки: устройства звука и приложения с микрофоном — в файл, и выйти")
     args = ap.parse_args()
+    if args.selftest:
+        with open(args.selftest, "w", encoding="utf-8") as f:
+            try:
+                f.write(f"версия {__version__}, {sys.platform}\n")
+                mics, spks = list_devices()
+                f.write(f"микрофоны: {mics}\nдинамики: {spks}\n")
+                f.write(f"держат микрофон: {mic_users()}\n")
+                if IS_MAC:
+                    import catap, sounddevice  # noqa: F401 — модули записи на месте
+                f.write("готово\n")
+            except Exception as e:
+                f.write(f"ошибка: {e!r}\n")
+                sys.exit(1)
+        return
     if args.topics:
         from . import topics
         with open(args.topics[1], "w", encoding="utf-8") as f:
@@ -1332,15 +1479,20 @@ def main():
                 step(f"ошибка: {e!r}")
                 sys.exit(1)
         return
-    ctypes.windll.kernel32.CreateMutexW(None, False, "NotetakerRecorder")
-    if ctypes.windll.kernel32.GetLastError() == 183:  # уже запущен — показать его окно
+    if IS_MAC:
+        running = not macos.first_instance()
+    else:
+        ctypes.windll.kernel32.CreateMutexW(None, False, "NotetakerRecorder")
+        running = ctypes.windll.kernel32.GetLastError() == 183
+    if running:  # уже запущен — показать его окно
         import socket
         try:
             with socket.create_connection(("127.0.0.1", PORT), timeout=2) as c:
                 c.sendall("\n".join(os.path.abspath(f) for f in args.files).encode("utf-8"))
         except OSError:
-            ctypes.windll.user32.MessageBoxW(None, "Notetaker уже запущен, но не отвечает. Закройте его через значок "
-                                             "в трее (правая кнопка → Выход) или перезагрузите компьютер.", "Notetaker", 0x30)
+            message("Notetaker уже запущен, но не отвечает. Закройте его через значок " +
+                    ("в Dock (правая кнопка → Завершить)" if IS_MAC else "в трее (правая кнопка → Выход)") +
+                    " или перезагрузите компьютер.")
         return
     try:
         app = App(hidden=args.hidden and not args.files)
@@ -1348,5 +1500,5 @@ def main():
         app.run()
     except Exception as e:
         log(f"сбой: {e!r}")
-        ctypes.windll.user32.MessageBoxW(None, f"Notetaker не запустился: {e}\nЖурнал: {LOG}", "Notetaker", 0x10)
+        message(f"Notetaker не запустился: {e}\nЖурнал: {LOG}", error=True)
         raise
