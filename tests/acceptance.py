@@ -511,6 +511,35 @@ def t_calendar_stop(app):
         meeting_end.clear()
 
 
+@case(21, "Mac: приложение не отпустило микрофон после звонка — стоп по тишине, хвост отрезан, заново не пишет")
+def t_quiet_stop(app):
+    wait(lambda: not app.processing and not app.jobs.qsize(), 30, "конца обработки прошлых встреч")
+    saved = n.QUIET_STOP_ON, n.QUIET_STOP, n.QUIET_TAIL
+    n.QUIET_STOP_ON, n.QUIET_STOP, n.QUIET_TAIL = True, 3, 1
+    try:
+        before = len(app.history)
+        call("skype", "Skype", time.time())
+        wait(lambda: app.state == "recording", 5, "автостарта")
+        rec = app.rec
+        time.sleep(1)
+        check(app.state == "recording", "остановил по тишине до первой речи — так обрезало бы ожидание собеседников")
+        time.sleep(n.MIN_LEN + 1)
+        rec.spoke, rec.last_speech = True, time.time()  # разговор был; дальше тишина, а микрофон держат
+        spoke_at = rec.last_speech
+        wait(lambda: app.state == "idle", n.QUIET_STOP + 5, "остановки по тишине при занятом микрофоне")
+        check("skype" in mic, "тест сломан: микрофон должен оставаться занятым")
+        wait(lambda: len(app.history) == before + 1, 3, "встречи в списке")
+        h = app.history[-1]
+        rec_sec = spoke_at + n.QUIET_TAIL - rec.t0
+        check(h["mins"] <= round(rec_sec / 60) + 1, "длина посчитана не до последней речи")
+        time.sleep(1.5)
+        check(app.state == "idle", "после остановки по тишине снова начал писать тот же звонок")
+        wait(lambda: app.history[-1]["status"] == "расшифровка готова", 20, "обработки")
+    finally:
+        hang_up("skype")
+        n.QUIET_STOP_ON, n.QUIET_STOP, n.QUIET_TAIL = saved
+
+
 @case(15, "флажок автозапуска")
 def t_startup(app):
     ui(app, lambda: (app.startup_var.set(True), app.toggle_startup()))
@@ -611,7 +640,7 @@ def stop_app(app):
 
 def run_all():
     cases = [t_auto_start, t_auto_stop, t_voice_note, t_cancel_recording, t_short, t_manual, t_switch,
-             t_switch_sync, t_switch_at_stop, t_hop, t_auto_off, t_meters, t_second_instance, t_processing, t_title, t_calendar_stop, t_import, t_startup,
+             t_switch_sync, t_switch_at_stop, t_hop, t_auto_off, t_meters, t_second_instance, t_processing, t_title, t_calendar_stop, t_quiet_stop, t_import, t_startup,
              t_quit_recording]
     app = start_app()
     for c in cases:

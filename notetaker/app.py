@@ -24,7 +24,7 @@ else:
 
 from .paths import APP_DIR, BUNDLE_DIR, DATA_DIR, FROZEN, MEETINGS_DIR
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 LOG, HISTORY, SETTINGS = (os.path.join(DATA_DIR, f) for f in ("notetaker.log", "history.json", "settings.json"))
 STARTUP_LNK = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup", "Notetaker.lnk")
 START_MENU_LNK = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs", "Notetaker.lnk")
@@ -36,6 +36,10 @@ POLL, CALL_AFTER, RELEASE_STOP, SILENCE_STOP, MIN_LEN = 3, 6, 15, 600, 60
 SILENCE_RMS = 60  # int16; ниже — тишина (шкалы и «дорожка молчит»; конец встречи — по речи, см. Capture._vad)
 VAD_RATE, VAD_EVERY, VAD_WINDOW = 16000, 5, 10  # детектор речи: 16 кГц, раз в 5 с по последним 10 с
 CAL_ASK_AFTER, CAL_WAIT, CAL_AGAIN = 300, 600, 900  # с: спросить после конца встречи; ждать ответа; «ещё пишем» — снова
+# На Mac приложения звонков (Skype, Zoom, Teams) часто не отпускают микрофон после звонка — по микрофону конец не виден.
+# Там автозапись останавливается и по тишине: речь уже была, а потом QUIET_STOP с никто не говорит. Хвост после
+# последней речи (кроме QUIET_TAIL с) отрезается. До первой речи (ждут собеседников) не останавливаем.
+QUIET_STOP_ON, QUIET_STOP, QUIET_TAIL = IS_MAC, 120, 10
 RATE = 48000  # дорожки пишутся моно 48 кГц
 QUIET_WARN = 60  # с: дорожка молчит, а другая звучит — предупредить в окне
 DEFAULT_DEVICE = macos.DEFAULT_DEVICE if IS_MAC else "По умолчанию Windows"
@@ -122,6 +126,7 @@ class Capture:
         self.streams, self.keeper, self.written = [None, None], None, [0, 0]
         self.devices, self.levels = ["", ""], [0.0, 0.0]
         self.t0 = self.last_sound = self.last_speech = time.time()
+        self.spoke = False  # детектор хоть раз слышал речь
         self.vad_buf = [collections.deque(), collections.deque()]  # последние VAD_WINDOW с каждой дорожки, 16 кГц
         self.vad_len = [0, 0]
         self.heard = [self.t0, self.t0]  # когда дорожка последний раз была не тихой
@@ -161,7 +166,7 @@ class Capture:
                 x = (np.concatenate(chunks)[-VAD_RATE * VAD_WINDOW:] / 32768.0).astype(np.float32)
                 try:
                     if any(next(vad.segment_batch(x[None], np.array([len(x)]), VAD_RATE, min_speech_duration_ms=300))):
-                        self.last_speech = time.time()
+                        self.last_speech, self.spoke = time.time(), True
                         break
                 except Exception as e:
                     log(f"детектор речи: {e!r}")
@@ -306,6 +311,7 @@ class MacCapture(Capture):
         self.streams, self.written = [None, None], [0, 0]
         self.devices, self.levels = ["", macos.SYSTEM_SOUND], [0.0, 0.0]
         self.t0 = self.last_sound = self.last_speech = time.time()
+        self.spoke = False
         self.vad_buf, self.vad_len = [collections.deque(), collections.deque()], [0, 0]
         self.heard, self.alive, self.tick = [self.t0, self.t0], [self.t0, self.t0], [self.t0, self.t0]
         self.lock = threading.Lock()
@@ -1116,6 +1122,10 @@ class App:
                     self.finish("микрофон отпущен", released)
                 elif now - self.rec.last_speech >= SILENCE_STOP:
                     self.finish("нет речи")
+                elif (QUIET_STOP_ON and not self.manual and self.rec.spoke
+                      and now - self.rec.last_speech >= QUIET_STOP):
+                    self.finish(f"нет речи {QUIET_STOP // 60} мин, микрофон не отпущен",
+                                until=self.rec.last_speech + QUIET_TAIL, trim=True)
                 elif self.manual:
                     self.check_calendar(now)
                 elif not self.announced and not released and (datetime.datetime.now() - self.started).total_seconds() >= MIN_LEN:
