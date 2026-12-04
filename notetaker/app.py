@@ -7,23 +7,29 @@
   «Не записывать» в окне или в меню значка (правая кнопка) — отменить; запись длиннее минуты уходит в Корзину.
 - Пишет две дорожки: микрофон (левый канал, «Я») и звук компьютера через WASAPI loopback (правый, «Собеседник»).
   Чтобы loopback не замолкал в тишине, в динамики играет беззвучный поток.
-- Конец — микрофон отпущен 15 с или 5 мин тишины на обеих дорожках. Короче минуты — не сохраняется.
+- Конец — микрофон отпущен 15 с или 10 мин без речи на обеих дорожках (речь ловит детектор голоса Silero:
+  шум, музыка и клавиатура остановке не мешают). Короче минуты — не сохраняется.
+- Запись, начатую кнопкой, микрофон не останавливает, и её легко забыть: через 5 мин после конца встречи
+  в календаре Outlook — окно «Остановить?»; нет ответа 10 мин — стоп, запись после вопроса отрезается.
 - Дальше: встреча.ogg и расшифровка.md в папке встречи; «Скопировать для выжимки» кладёт расшифровку
   с готовым промтом в буфер обмена — вставить в любой чат с нейросетью.
 """
-import argparse, ctypes, datetime, functools, json, os, queue, shutil, subprocess, sys, threading, time, wave, winreg
+import argparse, collections, ctypes, datetime, functools, json, os, queue, shutil, subprocess, sys, threading, time, wave, winreg
 
 from .paths import APP_DIR, BUNDLE_DIR, DATA_DIR, FROZEN, MEETINGS_DIR
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 LOG, HISTORY, SETTINGS = (os.path.join(DATA_DIR, f) for f in ("notetaker.log", "history.json", "settings.json"))
 STARTUP_LNK = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup", "Notetaker.lnk")
 START_MENU_LNK = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs", "Notetaker.lnk")
 PORT = 47812  # второй запуск стучится сюда, чтобы показать окно первого
 MIC_KEY = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
 EXCLUDE = ("notetaker", "python")  # сам Notetaker (и он же при запуске из исходников)
-POLL, CALL_AFTER, RELEASE_STOP, SILENCE_STOP, MIN_LEN = 3, 6, 15, 300, 60
-SILENCE_RMS = 60  # int16; ниже — тишина
+POLL, CALL_AFTER, RELEASE_STOP, SILENCE_STOP, MIN_LEN = 3, 6, 15, 600, 60
+# SILENCE_STOP — 10 мин без речи, а не 5: между разговорами бывают паузы в 8 мин (запись 24.11.2026)
+SILENCE_RMS = 60  # int16; ниже — тишина (шкалы и «дорожка молчит»; конец встречи — по речи, см. Capture._vad)
+VAD_RATE, VAD_EVERY, VAD_WINDOW = 16000, 5, 10  # детектор речи: 16 кГц, раз в 5 с по последним 10 с
+CAL_ASK_AFTER, CAL_WAIT, CAL_AGAIN = 300, 600, 900  # с: спросить после конца встречи; ждать ответа; «ещё пишем» — снова
 RATE = 48000  # дорожки пишутся моно 48 кГц
 QUIET_WARN = 60  # с: дорожка молчит, а другая звучит — предупредить в окне
 DEFAULT_DEVICE = "По умолчанию Windows"
@@ -107,7 +113,8 @@ class Capture:
             self.pa, self.p = pa, pa.PyAudio()
         self.streams, self.keeper, self.written = [None, None], None, [0, 0]
         self.devices, self.levels = ["", ""], [0.0, 0.0]
-        self.t0 = self.last_sound = time.time()
+        self.t0 = self.last_sound = self.last_speech = time.time()
+        self.vad_buf = [collections.deque(), collections.deque()]  # последние VAD_WINDOW с каждой дорожки, 16 кГц
         self.heard = [self.t0, self.t0]  # когда дорожка последний раз была не тихой
         self.alive = [self.t0, self.t0]  # когда в дорожке был хоть какой-то сигнал
         self.lock = threading.Lock()  # только запись в файлы
@@ -122,6 +129,34 @@ class Capture:
             raise
         if folder:
             threading.Thread(target=self._guard, daemon=True).start()
+            threading.Thread(target=self._vad, daemon=True).start()
+
+    def _vad(self):
+        """Речь на любой дорожке за последние VAD_WINDOW с → last_speech. По громкости конец встречи не виден:
+        шум комнаты, музыка, клавиатура держали запись часами. Детектор не загрузился — по громкости."""
+        try:
+            import numpy as np
+            vad = speech_detector()
+        except Exception as e:
+            log(f"детектор речи не загрузился, тишина по громкости: {e!r}")
+            while not self.stopped:
+                self.last_speech = self.last_sound
+                time.sleep(1)
+            return
+        while not self.stopped:
+            time.sleep(VAD_EVERY)
+            for t in range(2):
+                chunks = list(self.vad_buf[t])
+                if not chunks:
+                    continue
+                x = (np.concatenate(chunks)[-VAD_RATE * VAD_WINDOW:] / 32768.0).astype(np.float32)
+                try:
+                    if any(next(vad.segment_batch(x[None], np.array([len(x)]), VAD_RATE, min_speech_duration_ms=300))):
+                        self.last_speech = time.time()
+                        break
+                except Exception as e:
+                    log(f"детектор речи: {e!r}")
+                    self.last_speech = self.last_sound
 
     def _guard(self):
         """Поток устройства умер молча (подключили гарнитуру, сменилось устройство Windows по умолчанию) —
@@ -209,6 +244,11 @@ class Capture:
                 self.alive[track] = time.time()
             if rms > SILENCE_RMS:
                 self.last_sound = self.heard[track] = time.time()
+            if self.files[track]:  # для детектора речи: 48 → 16 кГц средним по трём отсчётам
+                buf = self.vad_buf[track]
+                buf.append(x[:len(x) // 3 * 3].reshape(-1, 3).mean(axis=1))
+                while len(buf) > VAD_WINDOW * 50 + 10:  # обработчик зовётся 50 раз в секунду
+                    buf.popleft()
             with self.lock:
                 w = self.files[track]
                 if w:
@@ -368,6 +408,40 @@ def retitle(path, h):
                 f.write("\n".join(lines))
     except OSError as e:
         log(f"переименование: {e!r}")
+
+
+@functools.lru_cache(maxsize=1)
+def speech_detector():
+    """Silero VAD из комплекта моделей — тот же, что ищет речь при расшифровке."""
+    import onnx_asr
+    from .transcribe import VAD_DIR
+    return onnx_asr.load_vad("silero", VAD_DIR)
+
+
+def trim_wavs(folder, seconds):
+    """Обрезать me.wav и them.wav до seconds с — хвост после конца встречи. Файлы пишет модуль wave:
+    заголовок 44 байта, размеры — в байтах 4 и 40. Другой заголовок — не трогаем."""
+    import struct
+    keep = max(0, int(seconds * RATE)) * 2
+    for name in ("me.wav", "them.wav"):
+        path = os.path.join(folder, name)
+        try:
+            with open(path, "r+b") as f:
+                head = f.read(44)
+                if head[:4] != b"RIFF" or head[36:40] != b"data" or struct.unpack("<I", head[40:44])[0] <= keep:
+                    continue
+                f.truncate(44 + keep)
+                f.seek(4)
+                f.write(struct.pack("<I", 36 + keep))
+                f.seek(40)
+                f.write(struct.pack("<I", keep))
+        except OSError as e:
+            log(f"обрезать {name}: {e!r}")
+
+
+def calendar_end(started):
+    from . import outlook
+    return outlook.meeting_end(started)
 
 
 def calendar_subject(start, end):
@@ -769,6 +843,7 @@ class App:
             self.state, self.app_name, self.cancelled = "countdown", app_name, False
         self.manual = manual  # ручную запись (переговорка без звонка) не останавливаем по микрофону
         self.announced = False
+        self.ask_at, self.ask_not_before, self.cal_next = None, 0.0, 0.0  # вопрос «остановить?» по календарю
         if self.cancelled:
             log(f"отменено до записи: {app_name}")
             self.state = "idle"
@@ -800,18 +875,22 @@ class App:
                          "Остановлю сам, когда звонок закончится. Не записывать — правой кнопкой по значку в трее."),
                          "Notetaker")
 
-    def finish(self, why, until=None):
+    def finish(self, why, until=None, trim=False):
         """until — когда микрофон отпустили (time.time()): длину встречи считаем до него, а не до остановки
-        через RELEASE_STOP, иначе голосовое на 50 с с хвостом ожидания стало бы «встречей» длиннее минуты."""
+        через RELEASE_STOP, иначе голосовое на 50 с с хвостом ожидания стало бы «встречей» длиннее минуты.
+        trim — и звук после until отрезать (остановка по календарю без ответа: хвост — не встреча)."""
         with self.finishing:
             if self.state != "recording":
                 return
             rec, folder, started, app_name, cancelled = self.rec, self.folder, self.started, self.app_name, self.cancelled
             self.state = "idle"
+        self.root.after(0, self.close_ask)  # окно вопроса — сразу, не ждать, пока допишутся файлы
         try:
             rec.stop()
         except Exception as e:
             log(f"остановка записи: {e!r}")
+        if trim and until:
+            trim_wavs(folder, until - rec.t0)
         sec = (datetime.datetime.fromtimestamp(until) if until else datetime.datetime.now()) - started
         sec = sec.total_seconds()
         log(f"стоп ({why}), {sec:.0f} с")
@@ -829,6 +908,69 @@ class App:
             self.icon.notify(f"Запись остановлена ({round(sec / 60)} мин). Расшифровываю, сообщу, когда будет готово.",
                              "Notetaker")
         self.tray("grey", "жду звонка")
+
+    def check_calendar(self, now):
+        """Запись кнопкой: через CAL_ASK_AFTER после конца встречи в Outlook — окно «Остановить?».
+        Нет ответа CAL_WAIT — стоп, звук после вопроса отрезается. «Ещё пишем» — спросить снова через CAL_AGAIN."""
+        if self.ask_at:
+            if now - self.ask_at >= CAL_WAIT:
+                self.finish("конец встречи по календарю, ответа нет", until=self.ask_at, trim=True)
+            return
+        if now < max(self.cal_next, self.ask_not_before):
+            return
+        self.cal_next = now + 60  # Outlook спрашиваем раз в минуту: встречу могут продлить
+        end = calendar_end(self.started)
+        if end and now >= end.timestamp() + CAL_ASK_AFTER:
+            self.ask_at = now
+            log(f"встреча по календарю кончилась в {end:%H:%M} — спрашиваю, остановить ли")
+            self.root.after(0, lambda: self.show_ask(end))
+
+    def show_ask(self, end):
+        """Окно поверх всех: уведомление Windows без кнопок и уходит в центр уведомлений незамеченным."""
+        import tkinter as tk
+        from tkinter import ttk
+        self.close_ask()
+        if self.state != "recording" or not self.ask_at:
+            return
+        stop_at = datetime.datetime.fromtimestamp(self.ask_at + CAL_WAIT)
+        w = self.ask_win = tk.Toplevel(self.root)
+        w.title("Notetaker")
+        w.attributes("-topmost", True)
+        w.resizable(False, False)
+        w.configure(bg=BG)
+        w.protocol("WM_DELETE_WINDOW", self.keep_recording)  # закрыли крестиком — значит, ещё пишем
+        box = ttk.Frame(w, padding=20)
+        box.pack()
+        ttk.Label(box, text=f"Встреча по календарю закончилась в {end:%H:%M}.\nЗапись ещё идёт — остановить?",
+                  style="Head.TLabel").pack(anchor="w")
+        ttk.Label(box, text=f"Не ответите — остановлю сам в {stop_at:%H:%M}, запись после этого вопроса отрежу.",
+                  foreground=MUTED).pack(anchor="w", pady=(6, 14))
+        row = ttk.Frame(box)
+        row.pack(anchor="w")
+        ttk.Button(row, text="Остановить", style="Accent.TButton", command=self.stop_from_ask).pack(side="left")
+        ttk.Button(row, text="Ещё пишем", command=self.keep_recording).pack(side="left", padx=8)
+        w.update_idletasks()
+        x = w.winfo_screenwidth() - w.winfo_width() - 40
+        y = w.winfo_screenheight() - w.winfo_height() - 120
+        w.geometry(f"+{x}+{y}")
+        self.icon.notify(f"Встреча закончилась в {end:%H:%M}, запись ещё идёт. Остановить?", "Notetaker")
+
+    def close_ask(self):
+        w, self.ask_win = getattr(self, "ask_win", None), None
+        if w:
+            try:
+                w.destroy()
+            except Exception:
+                pass
+
+    def stop_from_ask(self):
+        self.close_ask()
+        threading.Thread(target=self.finish, args=("вручную, по вопросу после встречи",), daemon=True).start()
+
+    def keep_recording(self):
+        self.close_ask()
+        self.ask_at, self.ask_not_before = None, time.time() + CAL_AGAIN
+        log("после встречи: ещё пишем")
 
     def watch(self):
         """Детектор звонка. Любая ошибка внутри — в журнал, детектор продолжает работать."""
@@ -858,8 +1000,10 @@ class App:
                 released = None if held or self.manual else (released or now)
                 if released and now - released >= RELEASE_STOP:
                     self.finish("микрофон отпущен", released)
-                elif now - self.rec.last_sound >= SILENCE_STOP:
-                    self.finish("тишина")
+                elif now - self.rec.last_speech >= SILENCE_STOP:
+                    self.finish("нет речи")
+                elif self.manual:
+                    self.check_calendar(now)
                 elif not self.announced and not released and (datetime.datetime.now() - self.started).total_seconds() >= MIN_LEN:
                     self.announce()  # микрофон занят дольше минуты — это встреча, а не голосовое (ожидание после отпускания не в счёт)
                 if self.state == "idle":

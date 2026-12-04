@@ -17,8 +17,8 @@ def _locale_text(dt):
     return f"{d.value} {t.value}"
 
 
-def subject(start, end):
-    """Тема встречи из календаря, которая больше всего совпала с записью [start, end]; нет — None."""
+def _items(start, end):
+    """Встречи календаря (не на весь день) между start и end: [(начало, конец, тема)]; Outlook закрыт — None."""
     try:
         import pythoncom, win32com.client
         pythoncom.CoInitialize()
@@ -31,26 +31,41 @@ def subject(start, end):
             items.IncludeRecurrences = True
             items.Sort("[Start]")
             day0 = start.replace(hour=0, minute=0)
-            found = items.Restrict(f"[Start] < '{_locale_text(end)}' AND [End] > '{_locale_text(day0)}'")
-            best, best_share = None, 0.0
-            rec = max((end - start).total_seconds(), 1)
+            found, out = items.Restrict(f"[Start] < '{_locale_text(end)}' AND [End] > '{_locale_text(day0)}'"), []
             for it in found:
                 if getattr(it, "AllDayEvent", False):
                     continue
                 s, e = _naive(it.Start), _naive(it.End)
                 if s >= end:
                     break
-                overlap = (min(e, end) - max(s, start)).total_seconds()
-                if overlap <= 0:
-                    continue
-                share = max(overlap / rec, overlap / max((e - s).total_seconds(), 1))
-                if share >= MIN_OVERLAP and share > best_share and (it.Subject or "").strip():
-                    best, best_share = it.Subject.strip(), share
-            return best
+                out.append((s, e, (it.Subject or "").strip()))
+            return out
         finally:
             pythoncom.CoUninitialize()
     except Exception:
         return None
+
+
+def subject(start, end):
+    """Тема встречи из календаря, которая больше всего совпала с записью [start, end]; нет — None."""
+    best, best_share = None, 0.0
+    rec = max((end - start).total_seconds(), 1)
+    for s, e, title in _items(start, end) or []:
+        overlap = (min(e, end) - max(s, start)).total_seconds()
+        if overlap <= 0:
+            continue
+        share = max(overlap / rec, overlap / max((e - s).total_seconds(), 1))
+        if share >= MIN_OVERLAP and share > best_share and title:
+            best, best_share = title, share
+    return best
+
+
+def meeting_end(started):
+    """Конец встречи, ради которой начали запись: шла в момент начала или началась в первые 15 мин.
+    Из нескольких — начавшаяся ближе всего к записи. Нет такой или Outlook закрыт — None."""
+    found = [(abs((s - started).total_seconds()), e) for s, e, _ in
+             _items(started, started + datetime.timedelta(minutes=15)) or [] if e > started]
+    return min(found)[1] if found else None
 
 
 def _naive(t):

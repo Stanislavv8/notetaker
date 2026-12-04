@@ -28,7 +28,7 @@
 18. Файл на расшифровку (m4a, mp3, mp4, wav): кнопкой и запуском программы с файлом; исходник цел; голоса —
     «Спикер N», а не по каналам; «Расшифровать заново» работает; битый файл → понятная ошибка.
 """
-import os, queue, shutil, socket, sys, tempfile, threading, time, traceback, wave
+import datetime, os, queue, shutil, socket, sys, tempfile, threading, time, traceback, wave
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from notetaker import app as n  # noqa: E402
@@ -68,6 +68,8 @@ def fake_transcription(src, out, title, progress, channels=True):
 n.run_transcription = fake_transcription
 calendar = []  # что «стоит в календаре Outlook» во время записи
 n.calendar_subject = lambda start, end: calendar[0] if calendar else None
+meeting_end = []  # когда «кончилась по календарю» встреча, ради которой начали запись кнопкой
+n.calendar_end = lambda started: meeting_end[0] if meeting_end else None
 real_mark = n.App.mark
 
 
@@ -479,6 +481,36 @@ def t_title(app):
     check(not manual or n.split_when(manual[0])[1] == "Запись вручную", "без календаря название не по приложению")
 
 
+@case(20, "запись кнопкой после конца встречи: вопрос, «Ещё пишем», без ответа — стоп и хвост отрезан")
+def t_calendar_stop(app):
+    saved = n.CAL_ASK_AFTER, n.CAL_WAIT
+    n.CAL_ASK_AFTER, n.CAL_WAIT = 0, 6
+    meeting_end.append(datetime.datetime.now() - datetime.timedelta(minutes=30))
+    try:
+        before = len(app.history)
+        ui(app, app.main_action)
+        wait(lambda: app.state == "recording", 3, "ручного старта")
+        wait(lambda: ui(app, lambda: bool(app.ask_win)), 10, "вопроса «остановить?»")
+        check(any("Остановить?" in t for t in app.icon.notes), "нет уведомления о конце встречи")
+        ui(app, app.keep_recording)
+        check(not ui(app, lambda: app.ask_win) and app.state == "recording", "«Ещё пишем» не оставил запись")
+        time.sleep(n.MIN_LEN + 1)  # иначе обрезанная до вопроса запись короче минимума и не сохранится
+        app.ask_not_before = app.cal_next = 0  # не ждать 15 мин до повторного вопроса
+        wait(lambda: ui(app, lambda: bool(app.ask_win)), 10, "повторного вопроса")
+        asked = app.ask_at
+        wait(lambda: app.state == "idle", n.CAL_WAIT + 10, "остановки без ответа")
+        wait(lambda: not ui(app, lambda: app.ask_win), 2, "закрытия окна вопроса после остановки")
+        wait(lambda: len(app.history) == before + 1, 3, "встречи в списке")
+        h = app.history[-1]
+        rec_sec = (datetime.datetime.fromtimestamp(asked) - datetime.datetime.strptime(
+            os.path.basename(h["folder"])[:16], "%Y-%m-%d %H.%M")).total_seconds()
+        check(h["mins"] <= round(rec_sec / 60) + 1, "длина встречи посчитана не до вопроса")
+        wait(lambda: app.history[-1]["status"] == "расшифровка готова", 20, "обработки")
+    finally:
+        n.CAL_ASK_AFTER, n.CAL_WAIT = saved
+        meeting_end.clear()
+
+
 @case(15, "флажок автозапуска")
 def t_startup(app):
     ui(app, lambda: (app.startup_var.set(True), app.toggle_startup()))
@@ -579,7 +611,7 @@ def stop_app(app):
 
 def run_all():
     cases = [t_auto_start, t_auto_stop, t_voice_note, t_cancel_recording, t_short, t_manual, t_switch,
-             t_switch_sync, t_switch_at_stop, t_hop, t_auto_off, t_meters, t_second_instance, t_processing, t_title, t_import, t_startup,
+             t_switch_sync, t_switch_at_stop, t_hop, t_auto_off, t_meters, t_second_instance, t_processing, t_title, t_calendar_stop, t_import, t_startup,
              t_quit_recording]
     app = start_app()
     for c in cases:
