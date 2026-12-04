@@ -24,7 +24,7 @@ else:
 
 from .paths import APP_DIR, BUNDLE_DIR, DATA_DIR, FROZEN, MEETINGS_DIR
 
-__version__ = "1.4.1"
+__version__ = "1.4.2"
 LOG, HISTORY, SETTINGS = (os.path.join(DATA_DIR, f) for f in ("notetaker.log", "history.json", "settings.json"))
 STARTUP_LNK = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup", "Notetaker.lnk")
 START_MENU_LNK = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs", "Notetaker.lnk")
@@ -520,8 +520,10 @@ def retitle(path, h):
 def speech_detector():
     """Silero VAD из комплекта моделей — тот же, что ищет речь при расшифровке."""
     import onnx_asr
-    from .transcribe import VAD_DIR
-    return onnx_asr.load_vad("silero", VAD_DIR)
+    from .transcribe import VAD_DIR, onnx_options
+    opts = onnx_options()
+    opts["sess_options"].intra_op_num_threads = 1  # детектор работает всю запись, ему хватит ядра
+    return onnx_asr.load_vad("silero", VAD_DIR, **opts)
 
 
 def trim_wavs(folder, seconds):

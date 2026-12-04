@@ -3,7 +3,7 @@
 Запись Notetaker'а — стерео: левый канал — микрофон («Я»), правый — звук компьютера («Собеседник»).
 Речь — GigaAM v3 (русский), голоса — 3D-Speaker CAM++ через sherpa-onnx.
 """
-import json, os
+import json, os, sys
 
 import numpy as np
 
@@ -17,6 +17,29 @@ MY_VOICE = os.path.join(DATA_DIR, "my_voice.json")  # отпечаток гол�
 VOICE_SAME, VOICE_MIN = 0.45, 1.5  # порог похожести голосов и самая короткая реплика для склейки голосов, с
 VOICE_SHORT = 0.4  # реплики от 0,4 до 1,5 с относятся к ближайшему голосу; ещё короче — к голосу перед ними
 MY_SAME = 0.5  # похожесть на отпечаток, с которой голос в микрофоне считается «Я»
+
+IS_MAC = sys.platform == "darwin"
+# Сколько ядер отдаём расшифровке. На Mac — половину: onnxruntime по умолчанию берёт все ядра,
+# а с CoreML ещё и видеоядро и гигабайты памяти на компиляцию модели — Mac зависал целиком.
+THREADS = max(1, (os.cpu_count() or 2) // 2) if IS_MAC else 0  # 0 — как решит onnxruntime (на Windows так и было)
+
+
+def onnx_options():
+    """Только процессор и ограниченное число потоков — для всех моделей onnxruntime."""
+    import onnxruntime as rt
+    so = rt.SessionOptions()
+    so.intra_op_num_threads = THREADS
+    so.inter_op_num_threads = 1
+    return {"sess_options": so, "providers": ["CPUExecutionProvider"]}
+
+
+def lower_priority():
+    """На Mac расшифровка идёт с пониженным приоритетом: окно, звонок и запись не тормозят."""
+    if IS_MAC:
+        try:
+            os.nice(10)
+        except OSError:
+            pass
 
 
 def decode(path, rate):
@@ -155,7 +178,7 @@ def number_voices(x, segs, labels):
     import sherpa_onnx
     if not os.path.exists(VOICE_MODEL):
         return labels
-    ext = sherpa_onnx.SpeakerEmbeddingExtractor(sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=VOICE_MODEL, num_threads=4))
+    ext = sherpa_onnx.SpeakerEmbeddingExtractor(sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=VOICE_MODEL, num_threads=THREADS or 4))
     out = list(labels)
 
     def name(idx, voice, title):
@@ -205,8 +228,8 @@ def asr():
     global _model
     if _model is None:
         import onnx_asr
-        _model = onnx_asr.load_model("gigaam-v3-e2e-rnnt", ASR_DIR, quantization="int8").with_vad(
-            onnx_asr.load_vad("silero", VAD_DIR))
+        _model = onnx_asr.load_model("gigaam-v3-e2e-rnnt", ASR_DIR, quantization="int8", **onnx_options()).with_vad(
+            onnx_asr.load_vad("silero", VAD_DIR, **onnx_options()))
     return _model
 
 
@@ -215,7 +238,7 @@ def label_voices(x, segs):
     import sherpa_onnx
     if not os.path.exists(VOICE_MODEL) or not segs:
         return ["Спикер 1"] * len(segs)
-    ext = sherpa_onnx.SpeakerEmbeddingExtractor(sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=VOICE_MODEL, num_threads=4))
+    ext = sherpa_onnx.SpeakerEmbeddingExtractor(sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=VOICE_MODEL, num_threads=THREADS or 4))
     idx = list(range(len(segs)))
     voice, _ = voice_groups(ext, x.mean(axis=1), segs, idx)
     out, order, last = [], {}, 0
@@ -228,6 +251,7 @@ def label_voices(x, segs):
 def transcribe(src, out, title, progress=lambda text: None, channels=True):
     """Расшифровать запись src в файл out (Markdown). progress — строка хода для окна.
     channels — запись Notetaker'а (левый канал — я, правый — собеседники); False — файл пользователя."""
+    lower_priority()
     progress("готовлю звук")
     x = read_audio(src)
     dur = len(x) / 16000
