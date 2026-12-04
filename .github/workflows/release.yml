@@ -76,7 +76,7 @@ jobs:
             **macOS** (14.2 и новее, Mac на Apple Silicon — M1 и новее) — файл `…-macos.zip`: распакуйте и перенесите `Notetaker.app` в «Программы». Программа не подписана сертификатом Apple: при первом запуске откройте «Системные настройки» → «Конфиденциальность и безопасность» → «Всё равно открыть».
 
   build-mac:
-    runs-on: macos-14  # Apple Silicon
+    runs-on: macos-latest  # Apple Silicon
     steps:
       - uses: actions/checkout@v4
 
